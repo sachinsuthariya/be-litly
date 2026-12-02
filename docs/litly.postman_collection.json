@@ -1,0 +1,446 @@
+{
+  "info": {
+    "_postman_id": "7b8e5a1b-32c1-4b72-8f92-938b816f1c42",
+    "name": "Litly Serverless API",
+    "description": "Production-grade API collection for Litly URL Shortener, Analytics, and User Services.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://127.0.0.1:3000",
+      "type": "string"
+    },
+    {
+      "key": "bearerToken",
+      "value": "mock-cognito-jwt-token",
+      "type": "string"
+    },
+    {
+      "key": "userId",
+      "value": "user-456",
+      "type": "string"
+    },
+    {
+      "key": "shortCode",
+      "value": "k8P9x2A",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "1. URL Service",
+      "description": "URL shortening, resolution, deletion, and query operations.",
+      "item": [
+        {
+          "name": "Create Short URL",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test(\"Status code is 201 Created\", function () {",
+                  "    pm.response.to.have.status(201);",
+                  "});",
+                  "",
+                  "pm.test(\"Response contains shortCode and shortUrl\", function () {",
+                  "    var jsonData = pm.response.json();",
+                  "    pm.expect(jsonData).to.have.property('shortCode');",
+                  "    pm.expect(jsonData).to.have.property('shortUrl');",
+                  "    pm.expect(jsonData.longUrl).to.eql(\"https://aws.amazon.com/dynamodb/\");",
+                  "    ",
+                  "    // Dynamically store the generated shortCode for subsequent requests",
+                  "    pm.collectionVariables.set(\"shortCode\", jsonData.shortCode);",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{bearerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "x-user-id",
+                "value": "{{userId}}",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"longUrl\": \"https://aws.amazon.com/dynamodb/\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/urls",
+              "host": ["{{baseUrl}}"],
+              "path": ["urls"]
+            },
+            "description": "Generates a 7-character Base62 short URL and publishes URL_CREATED event."
+          },
+          "response": []
+        },
+        {
+          "name": "Resolve Short URL (Redirect)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test(\"Status is 302 Found or 200 OK after redirect\", function () {",
+                  "    pm.expect(pm.response.code).to.be.oneOf([200, 302]);",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/{{shortCode}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["{{shortCode}}"]
+            },
+            "description": "Resolves shortCode and returns 302 redirect with private client cache header. Asynchronously emits URL_CLICKED telemetry."
+          },
+          "response": []
+        },
+        {
+          "name": "List Public URLs (Paginated Scan)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test(\"Status code is 200 OK\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test(\"Response contains items array\", function () {",
+                  "    var jsonData = pm.response.json();",
+                  "    pm.expect(jsonData.items).to.be.an('array');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/urls?limit=20",
+              "host": ["{{baseUrl}}"],
+              "path": ["urls"],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "20"
+                },
+                {
+                  "key": "nextToken",
+                  "value": "",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Global paginated scan of public short URLs."
+          },
+          "response": []
+        },
+        {
+          "name": "List Authenticated User URLs (GSI Query)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test(\"Status code is 200 OK\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test(\"Returns user URLs array\", function () {",
+                  "    var jsonData = pm.response.json();",
+                  "    pm.expect(jsonData.items).to.be.an('array');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{bearerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "x-user-id",
+                "value": "{{userId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/users/me/urls?limit=20",
+              "host": ["{{baseUrl}}"],
+              "path": ["users", "me", "urls"],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": "Queries UserUrlsIndex GSI for all URLs owned by caller, sorted newest first."
+          },
+          "response": []
+        },
+        {
+          "name": "Delete Short URL",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test(\"Status code is 200 OK\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{bearerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "x-user-id",
+                "value": "{{userId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/urls/{{shortCode}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["urls", "{{shortCode}}"]
+            },
+            "description": "Deletes short code from DynamoDB and emits URL_DELETED event."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "2. Analytics Service",
+      "description": "Click aggregation, device metrics, and geo-breakdown reporting.",
+      "item": [
+        {
+          "name": "Get URL Analytics",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test(\"Status code is 200 OK\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test(\"Response contains totalClicks and breakdowns\", function () {",
+                  "    var jsonData = pm.response.json();",
+                  "    pm.expect(jsonData).to.have.property('totalClicks');",
+                  "    pm.expect(jsonData).to.have.property('devices');",
+                  "    pm.expect(jsonData).to.have.property('countries');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/urls/{{shortCode}}/analytics",
+              "host": ["{{baseUrl}}"],
+              "path": ["urls", "{{shortCode}}", "analytics"]
+            },
+            "description": "Retrieves real-time aggregated click counts, devices (desktop, mobile, tablet), and country statistics."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "3. User & Identity Service",
+      "description": "Cognito profile synchronization, preferences, and account state.",
+      "item": [
+        {
+          "name": "Sync User Profile",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test(\"Status code is 200 OK or 201 Created\", function () {",
+                  "    pm.expect(pm.response.code).to.be.oneOf([200, 201]);",
+                  "});",
+                  "",
+                  "pm.test(\"Returns profile attributes with tier quota\", function () {",
+                  "    var jsonData = pm.response.json();",
+                  "    pm.expect(jsonData).to.have.property('userId');",
+                  "    pm.expect(jsonData).to.have.property('tier');",
+                  "    pm.expect(jsonData).to.have.property('quota');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{bearerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "x-user-id",
+                "value": "{{userId}}",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Alice Smith\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/users/sync",
+              "host": ["{{baseUrl}}"],
+              "path": ["users", "sync"]
+            },
+            "description": "Synchronizes Cognito authentication claims into DynamoDB and emits USER_REGISTERED event for welcome notifications."
+          },
+          "response": []
+        },
+        {
+          "name": "Get Current Profile",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test(\"Status code is 200 OK\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test(\"Profile matches authenticated user\", function () {",
+                  "    var jsonData = pm.response.json();",
+                  "    pm.expect(jsonData.userId).to.eql(pm.collectionVariables.get(\"userId\"));",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{bearerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "x-user-id",
+                "value": "{{userId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/users/me",
+              "host": ["{{baseUrl}}"],
+              "path": ["users", "me"]
+            },
+            "description": "Retrieves the authenticated user's profile, quotas, and notification preferences."
+          },
+          "response": []
+        },
+        {
+          "name": "Update User Preferences",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test(\"Status code is 200 OK\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test(\"Returns success message and updated attributes\", function () {",
+                  "    var jsonData = pm.response.json();",
+                  "    pm.expect(jsonData).to.have.property('message');",
+                  "    pm.expect(jsonData).to.have.property('updatedAttributes');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{bearerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "x-user-id",
+                "value": "{{userId}}",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Alice Cooper\",\n  \"notificationsEnabled\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/users/me",
+              "host": ["{{baseUrl}}"],
+              "path": ["users", "me"]
+            },
+            "description": "Updates editable profile attributes and notification preferences."
+          },
+          "response": []
+        }
+      ]
+    }
+  ]
+}
+

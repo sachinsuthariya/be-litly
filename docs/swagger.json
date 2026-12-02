@@ -1,0 +1,898 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Litly URL Shortener & Analytics API",
+    "description": "Production-grade Serverless URL Shortener and Real-Time Telemetry Analytics Platform.\n\n### Architecture Overview\n- **Monorepo Microservices**: URL Service, Analytics Service, User Service, and Notification Service.\n- **Persistence**: Consolidated DynamoDB Single-Table Design (`UrlsTable`) with GSI and TTL.\n- **Event Fan-out**: Amazon SNS (`LitlyEventsTopic`) decoupled from consumers via Amazon SQS with DLQs.\n- **Authentication**: Amazon Cognito User Pool JWT Bearer Tokens.\n",
+    "version": "1.0.0",
+    "contact": {
+      "name": "Litly Engineering Team",
+      "email": "engineering@litly.internal"
+    }
+  },
+  "servers": [
+    {
+      "url": "https://{apiId}.execute-api.{region}.amazonaws.com/Prod",
+      "description": "AWS API Gateway Production Deployment",
+      "variables": {
+        "apiId": {
+          "default": "abc123xyz",
+          "description": "API Gateway REST API identifier"
+        },
+        "region": {
+          "default": "us-east-1",
+          "description": "AWS Region"
+        }
+      }
+    },
+    {
+      "url": "http://127.0.0.1:3000",
+      "description": "Local SAM CLI Development (`sam local start-api`)"
+    }
+  ],
+  "tags": [
+    {
+      "name": "URL Service",
+      "description": "Core short link tokenization, resolution, listing, and lifecycle management."
+    },
+    {
+      "name": "Analytics Service",
+      "description": "Real-time aggregated click telemetry, device breakdowns, and geographical metrics."
+    },
+    {
+      "name": "User Service",
+      "description": "Customer profile synchronization, preferences, and tier quota management."
+    }
+  ],
+  "paths": {
+    "/urls": {
+      "post": {
+        "tags": [
+          "URL Service"
+        ],
+        "summary": "Create Short URL",
+        "description": "Generates a collision-resistant 7-character Base62 short URL.\nOptionally associates the link with the authenticated user ID extracted from Cognito claims or `x-user-id`.\nEmits a `URL_CREATED` domain event to SNS.\n",
+        "operationId": "createUrl",
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateUrlRequest"
+              },
+              "example": {
+                "longUrl": "https://aws.amazon.com/dynamodb/"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Short URL successfully created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UrlItem"
+                },
+                "example": {
+                  "shortCode": "k8P9x2A",
+                  "shortUrl": "https://litly.io/k8P9x2A",
+                  "longUrl": "https://aws.amazon.com/dynamodb/",
+                  "userId": "user-456",
+                  "createdAt": "2026-10-07T12:00:00.000Z"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed or missing URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "Invalid or missing longUrl"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Collision retry limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "Collision retry limit exceeded, please try again"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "URL Service"
+        ],
+        "summary": "List Public URLs",
+        "description": "Scans and returns paginated global short URLs.\nUses opaque cursor-based pagination via `nextToken` (base64-encoded `LastEvaluatedKey`).\n",
+        "operationId": "listPublicUrls",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Number of items to return (clamped between 1 and 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 20
+            }
+          },
+          {
+            "name": "nextToken",
+            "in": "query",
+            "description": "Opaque pagination cursor from previous response",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successfully retrieved list of URLs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaginatedUrlsResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/{shortCode}": {
+      "get": {
+        "tags": [
+          "URL Service"
+        ],
+        "summary": "Resolve Short URL",
+        "description": "Resolves short token to original destination URL.\nReturns HTTP `302 Found` with client caching (`Cache-Control: private, max-age=90`).\nAsynchronously emits `URL_CLICKED` telemetry to Amazon SNS without blocking the redirect.\n",
+        "operationId": "resolveUrl",
+        "parameters": [
+          {
+            "name": "shortCode",
+            "in": "path",
+            "required": true,
+            "description": "7-character Base62 short identifier",
+            "schema": {
+              "type": "string",
+              "example": "k8P9x2A"
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Temporary redirect to destination URL",
+            "headers": {
+              "Location": {
+                "description": "Original destination long URL",
+                "schema": {
+                  "type": "string",
+                  "format": "uri",
+                  "example": "https://aws.amazon.com/dynamodb/"
+                }
+              },
+              "Cache-Control": {
+                "description": "Private client caching directive",
+                "schema": {
+                  "type": "string",
+                  "example": "private, max-age=90"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing shortCode path parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Short URL not found or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "Short URL not found",
+                  "shortCode": "nonexistent"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/urls/{shortCode}": {
+      "delete": {
+        "tags": [
+          "URL Service"
+        ],
+        "summary": "Delete Short URL",
+        "description": "Permanently deletes a short URL from DynamoDB (`attribute_exists` condition).\nEmits a `URL_DELETED` event to Amazon SNS to notify downstream audit logs and user alerts.\n",
+        "operationId": "deleteUrl",
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {}
+        ],
+        "parameters": [
+          {
+            "name": "shortCode",
+            "in": "path",
+            "required": true,
+            "description": "Short code to delete",
+            "schema": {
+              "type": "string",
+              "example": "k8P9x2A"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "URL successfully deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "URL deleted successfully"
+                    },
+                    "shortCode": {
+                      "type": "string",
+                      "example": "k8P9x2A"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Short URL does not exist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/users/me/urls": {
+      "get": {
+        "tags": [
+          "URL Service"
+        ],
+        "summary": "List Authenticated User URLs",
+        "description": "Retrieves URLs owned by the authenticated caller using the `UserUrlsIndex` DynamoDB Global Secondary Index.\nResults are returned newest first (`createdAt` descending).\n",
+        "operationId": "listUserUrls",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Number of items to return (1-50, default 20)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20
+            }
+          },
+          {
+            "name": "nextToken",
+            "in": "query",
+            "description": "Opaque pagination cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "User's owned URLs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaginatedUrlsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized - missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/urls/{shortCode}/analytics": {
+      "get": {
+        "tags": [
+          "Analytics Service"
+        ],
+        "summary": "Get URL Analytics Breakdown",
+        "description": "Returns aggregated click telemetry and device/geographical breakdowns for a given short code.\n",
+        "operationId": "getUrlAnalytics",
+        "parameters": [
+          {
+            "name": "shortCode",
+            "in": "path",
+            "required": true,
+            "description": "Short code identifier",
+            "schema": {
+              "type": "string",
+              "example": "k8P9x2A"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Real-time analytics report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyticsResponse"
+                },
+                "example": {
+                  "shortCode": "k8P9x2A",
+                  "longUrl": "https://aws.amazon.com/dynamodb/",
+                  "totalClicks": 142,
+                  "lastClickedAt": "2026-10-07T14:30:00.000Z",
+                  "devices": {
+                    "desktop": 100,
+                    "mobile": 40,
+                    "tablet": 2
+                  },
+                  "countries": {
+                    "US": 80,
+                    "IN": 45,
+                    "GB": 17
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Short URL not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/users/sync": {
+      "post": {
+        "tags": [
+          "User Service"
+        ],
+        "summary": "Synchronize User Profile",
+        "description": "Synchronizes verified Cognito JWT identity attributes (`sub`, `email`) into the DynamoDB user entity (`shortCode = USER#<userId>`).\nInitializes default FREE tier limits and preferences.\nEmits a `USER_REGISTERED` event to SNS to trigger onboarding welcome notifications.\n",
+        "operationId": "syncUser",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "example": "Alice Smith"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Existing user profile returned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserProfile"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "New user profile initialized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserProfile"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing authenticated user context",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/users/me": {
+      "get": {
+        "tags": [
+          "User Service"
+        ],
+        "summary": "Get Current User Profile",
+        "description": "Retrieves profile details, tier limits, account status, and notification preferences for the authenticated caller.\n",
+        "operationId": "getProfile",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "User profile details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserProfile"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Profile not yet synchronized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "User Service"
+        ],
+        "summary": "Update User Preferences",
+        "description": "Updates editable profile preferences (e.g. `notificationsEnabled`, `name`).\n",
+        "operationId": "updateProfile",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateProfileRequest"
+              },
+              "example": {
+                "name": "Alice Cooper",
+                "notificationsEnabled": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Profile successfully updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "Profile updated successfully"
+                    },
+                    "updatedAttributes": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No valid update attributes provided",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "Amazon Cognito User Pool Access or ID Token. In local testing, send via header `x-user-id`."
+      }
+    },
+    "schemas": {
+      "CreateUrlRequest": {
+        "type": "object",
+        "required": [
+          "longUrl"
+        ],
+        "properties": {
+          "longUrl": {
+            "type": "string",
+            "format": "uri",
+            "description": "Destination HTTP/HTTPS web address",
+            "example": "https://aws.amazon.com/dynamodb/"
+          }
+        }
+      },
+      "UrlItem": {
+        "type": "object",
+        "properties": {
+          "shortCode": {
+            "type": "string",
+            "example": "k8P9x2A"
+          },
+          "shortUrl": {
+            "type": "string",
+            "format": "uri",
+            "example": "https://litly.io/k8P9x2A"
+          },
+          "longUrl": {
+            "type": "string",
+            "format": "uri",
+            "example": "https://aws.amazon.com/dynamodb/"
+          },
+          "userId": {
+            "type": "string",
+            "nullable": true,
+            "example": "user-456"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time",
+            "example": "2026-10-07T12:00:00.000Z"
+          },
+          "totalClicks": {
+            "type": "integer",
+            "example": 0
+          }
+        }
+      },
+      "PaginatedUrlsResponse": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UrlItem"
+            }
+          },
+          "count": {
+            "type": "integer",
+            "example": 1
+          },
+          "nextToken": {
+            "type": "string",
+            "nullable": true,
+            "description": "Base64 pagination cursor",
+            "example": "ZXlKMWN..."
+          }
+        }
+      },
+      "AnalyticsResponse": {
+        "type": "object",
+        "properties": {
+          "shortCode": {
+            "type": "string",
+            "example": "k8P9x2A"
+          },
+          "longUrl": {
+            "type": "string",
+            "format": "uri",
+            "example": "https://aws.amazon.com/dynamodb/"
+          },
+          "totalClicks": {
+            "type": "integer",
+            "example": 142
+          },
+          "lastClickedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "example": "2026-10-07T14:30:00.000Z"
+          },
+          "devices": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "example": {
+              "desktop": 100,
+              "mobile": 40,
+              "tablet": 2
+            }
+          },
+          "countries": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "example": {
+              "US": 80,
+              "IN": 45,
+              "GB": 17
+            }
+          }
+        }
+      },
+      "UserProfile": {
+        "type": "object",
+        "properties": {
+          "userId": {
+            "type": "string",
+            "example": "user-456"
+          },
+          "email": {
+            "type": "string",
+            "format": "email",
+            "example": "alice@example.com"
+          },
+          "name": {
+            "type": "string",
+            "example": "Alice Smith"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "FREE",
+              "PRO",
+              "ENTERPRISE"
+            ],
+            "example": "FREE"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ACTIVE",
+              "SUSPENDED"
+            ],
+            "example": "ACTIVE"
+          },
+          "preferences": {
+            "type": "object",
+            "properties": {
+              "notificationsEnabled": {
+                "type": "boolean",
+                "example": true
+              }
+            }
+          },
+          "quota": {
+            "type": "object",
+            "properties": {
+              "maxUrls": {
+                "type": "integer",
+                "example": 500
+              },
+              "customAliasAllowed": {
+                "type": "boolean",
+                "example": false
+              }
+            }
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time",
+            "example": "2026-10-07T12:00:00.000Z"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "example": "2026-10-07T12:00:00.000Z"
+          }
+        }
+      },
+      "UpdateProfileRequest": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "example": "Alice Cooper"
+          },
+          "notificationsEnabled": {
+            "type": "boolean",
+            "example": false
+          }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string",
+            "example": "Resource not found"
+          },
+          "shortCode": {
+            "type": "string",
+            "example": "k8P9x2A"
+          }
+        }
+      }
+    }
+  }
+}
