@@ -1,0 +1,8 @@
+{
+  "httpMethod": "GET",
+  "path": "/urls",
+  "queryStringParameters": {
+    "limit": "10"
+  }
+}
+

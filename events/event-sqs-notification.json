@@ -1,0 +1,16 @@
+{
+  "Records": [
+    {
+      "messageId": "notif-msg-001",
+      "receiptHandle": "mock-receipt-handle-001",
+      "body": "{\"Type\":\"Notification\",\"MessageId\":\"sns-001\",\"TopicArn\":\"arn:aws:sns:us-east-1:123456789012:litly-events-local\",\"Message\":\"{\\\"eventType\\\":\\\"USER_REGISTERED\\\",\\\"userId\\\":\\\"user-456\\\",\\\"email\\\":\\\"alice@example.com\\\",\\\"name\\\":\\\"Alice Smith\\\"}\",\"MessageAttributes\":{\"eventType\":{\"Type\":\"String\",\"Value\":\"USER_REGISTERED\"}}}",
+      "attributes": {
+        "ApproximateReceiveCount": "1",
+        "SentTimestamp": "1728312000000"
+      },
+      "eventSource": "aws:sqs",
+      "awsRegion": "us-east-1"
+    }
+  ]
+}
+

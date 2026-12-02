@@ -1,0 +1,67 @@
+# AWS SAM CLI Configuration for Multi-Environment Deployments
+# Reference: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-sam-cli-config.html
+
+version = 0.1
+
+[default.global.parameters]
+stack_name = "litly-dev"
+
+[default.build.parameters]
+cached = true
+parallel = true
+
+[default.validate.parameters]
+lint = true
+
+[default.local_start_api.parameters]
+env_vars = "env.json"
+port = 3000
+
+[default.local_start_lambda.parameters]
+env_vars = "env.json"
+
+# ==============================================================================
+# ENVIRONMENT: DEVELOPMENT (dev)
+# Fast iterations, automatic changesets, hot syncing
+# ==============================================================================
+[dev.global.parameters]
+stack_name = "litly-dev"
+
+[dev.deploy.parameters]
+stack_name = "litly-dev"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = false
+resolve_s3 = true
+tags = "Environment=\"dev\" Project=\"Litly\""
+
+[dev.sync.parameters]
+stack_name = "litly-dev"
+watch = true
+
+# ==============================================================================
+# ENVIRONMENT: STAGING (stage)
+# Pre-production validation, manual changeset confirmation
+# ==============================================================================
+[stage.global.parameters]
+stack_name = "litly-stage"
+
+[stage.deploy.parameters]
+stack_name = "litly-stage"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+resolve_s3 = true
+tags = "Environment=\"stage\" Project=\"Litly\""
+
+# ==============================================================================
+# ENVIRONMENT: PRODUCTION (prod)
+# Production release with explicit approval and safety controls
+# ==============================================================================
+[prod.global.parameters]
+stack_name = "litly-prod"
+
+[prod.deploy.parameters]
+stack_name = "litly-prod"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+resolve_s3 = true
+tags = "Environment=\"prod\" Project=\"Litly\""

@@ -1,0 +1,9 @@
+{
+  "httpMethod": "POST",
+  "path": "/urls",
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": "{\"longUrl\": \"https://aws.amazon.com/lambda/\"}"
+}
+

@@ -1,0 +1,8 @@
+{
+  "httpMethod": "DELETE",
+  "path": "/urls/abc123",
+  "pathParameters": {
+    "shortCode": "abc123"
+  }
+}
+

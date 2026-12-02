@@ -1,0 +1,56 @@
+{
+  "name": "litly-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "services/*"
+  ],
+  "scripts": {
+    "build": "sam build",
+    "validate": "sam validate",
+    "test": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js",
+    "test:coverage": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --coverage",
+    "test:watch": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --watch",
+    "start:local": "sam local start-api --env-vars env.json --port 3000",
+    "swagger": "node scripts/serve-swagger.mjs",
+    "docs:serve": "node scripts/serve-swagger.mjs",
+    "start:lambda": "sam local start-lambda --env-vars env.json",
+    "dev:sync": "sam sync --config-env dev --watch",
+    "deploy:dev": "sam deploy --config-env dev",
+    "deploy:stage": "sam deploy --config-env stage",
+    "deploy:prod": "sam deploy --config-env prod",
+    "invoke:create-url": "sam local invoke CreateUrlFunction -e events/event-create-url.json --env-vars env.json",
+    "invoke:get-url": "sam local invoke GetUrlFunction -e events/event-get-url.json --env-vars env.json",
+    "invoke:list-urls": "sam local invoke ListUrlsFunction -e events/event-list-urls.json --env-vars env.json",
+    "invoke:list-user-urls": "sam local invoke ListUserUrlsFunction -e events/event-list-user-urls.json --env-vars env.json",
+    "invoke:delete-url": "sam local invoke DeleteUrlFunction -e events/event-delete-url.json --env-vars env.json",
+    "invoke:analytics": "sam local invoke GetAnalyticsFunction -e events/event-get-analytics.json --env-vars env.json",
+    "invoke:click-worker": "sam local invoke ClickConsumerFunction -e events/event-sqs-click.json --env-vars env.json",
+    "invoke:sync-user": "sam local invoke SyncUserFunction -e events/event-sync-user.json --env-vars env.json",
+    "invoke:get-profile": "sam local invoke GetProfileFunction -e events/event-get-profile.json --env-vars env.json",
+    "invoke:update-profile": "sam local invoke UpdateProfileFunction -e events/event-update-profile.json --env-vars env.json",
+    "invoke:notification": "sam local invoke NotificationConsumerFunction -e events/event-sqs-notification.json --env-vars env.json"
+  },
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.398.0",
+    "@aws-sdk/client-sns": "^3.1147.0",
+    "@aws-sdk/lib-dynamodb": "^3.398.0"
+  },
+  "devDependencies": {
+    "aws-sdk-client-mock": "^2.0.0",
+    "jest": "^29.2.1"
+  },
+  "jest": {
+    "testMatch": [
+      "**/services/**/tests/**/*.test.mjs"
+    ],
+    "modulePathIgnorePatterns": [
+      "<rootDir>/.aws-sam"
+    ],
+    "moduleFileExtensions": [
+      "mjs",
+      "js"
+    ]
+  }
+}

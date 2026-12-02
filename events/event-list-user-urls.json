@@ -1,0 +1,11 @@
+{
+  "httpMethod": "GET",
+  "path": "/users/me/urls",
+  "headers": {
+    "x-user-id": "usr_dev_100"
+  },
+  "queryStringParameters": {
+    "limit": "10"
+  }
+}
+

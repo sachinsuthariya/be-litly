@@ -1,0 +1,9 @@
+{
+  "Records": [
+    {
+      "messageId": "sqs-msg-101",
+      "body": "{\"Type\":\"Notification\",\"Message\":\"{\\\"eventType\\\":\\\"URL_CLICKED\\\",\\\"data\\\":{\\\"shortCode\\\":\\\"abc123\\\",\\\"country\\\":\\\"US\\\",\\\"device\\\":\\\"mobile\\\"}}\"}"
+    }
+  ]
+}
+

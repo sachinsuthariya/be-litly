@@ -1,0 +1,538 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Litly - Serverless URL Shortener Platform
+
+Globals:
+  Function:
+    Runtime: nodejs24.x
+    Architectures:
+      - arm64
+    Timeout: 5
+    MemorySize: 256
+    Tracing: Active
+    LoggingConfig:
+      LogFormat: JSON
+  Api:
+    TracingEnabled: true
+    Cors:
+      AllowMethods: "'GET,POST,PATCH,DELETE,OPTIONS'"
+      AllowHeaders: "'Content-Type,Authorization,x-user-id'"
+      AllowOrigin: "'*'"
+
+Resources:
+  # Messaging: Central Events SNS Topic for Asynchronous Fan-Out
+  LitlyEventsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-events"
+
+  # Compute: POST /urls
+  CreateUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: services/url-service/
+      Handler: src/handlers/create-url.handler
+      Description: Validates longUrl, extracts userId, generates unique shortCode, and persists to DynamoDB
+      Environment:
+        Variables:
+          URLS_TABLE: !Ref UrlsTable
+          EVENT_TOPIC_ARN: !Ref LitlyEventsTopic
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt UrlsTable.Arn
+            - Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref LitlyEventsTopic
+      Events:
+        CreateUrlApi:
+          Type: Api
+          Properties:
+            Path: /urls
+            Method: POST
+
+  # Compute: GET /{shortCode}
+  GetUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: services/url-service/
+      Handler: src/handlers/get-url.handler
+      Description: Resolves shortCode, redirects (HTTP 302), and publishes URL_CLICKED event to SNS
+      Environment:
+        Variables:
+          URLS_TABLE: !Ref UrlsTable
+          EVENT_TOPIC_ARN: !Ref LitlyEventsTopic
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UrlsTable.Arn
+            - Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref LitlyEventsTopic
+      Events:
+        GetUrlApi:
+          Type: Api
+          Properties:
+            Path: /{shortCode}
+            Method: GET
+
+  # Compute: DELETE /urls/{shortCode}
+  DeleteUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: services/url-service/
+      Handler: src/handlers/delete-url.handler
+      Description: Deletes a short URL mapping by shortCode and publishes URL_DELETED event
+      Environment:
+        Variables:
+          URLS_TABLE: !Ref UrlsTable
+          EVENT_TOPIC_ARN: !Ref LitlyEventsTopic
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:DeleteItem
+              Resource: !GetAtt UrlsTable.Arn
+            - Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref LitlyEventsTopic
+      Events:
+        DeleteUrlApi:
+          Type: Api
+          Properties:
+            Path: /urls/{shortCode}
+            Method: DELETE
+
+  # Compute: GET /urls (Admin / Public Discovery Paginated Scan)
+  ListUrlsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: services/url-service/
+      Handler: src/handlers/list-urls.handler
+      Description: Lists short URLs with cursor-based pagination
+      Environment:
+        Variables:
+          URLS_TABLE: !Ref UrlsTable
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:Scan
+              Resource: !GetAtt UrlsTable.Arn
+      Events:
+        ListUrlsApi:
+          Type: Api
+          Properties:
+            Path: /urls
+            Method: GET
+
+  # Compute: GET /users/me/urls (Authenticated User Links Query via GSI)
+  ListUserUrlsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: services/url-service/
+      Handler: src/handlers/list-user-urls.handler
+      Description: Queries URLs owned by the authenticated user using UserUrlsIndex GSI
+      Environment:
+        Variables:
+          URLS_TABLE: !Ref UrlsTable
+      Policies:
+        # Least-privilege IAM: ONLY dynamodb:Query on the UserUrlsIndex GSI
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !Sub "${UrlsTable.Arn}/index/UserUrlsIndex"
+      Events:
+        ListUserUrlsApi:
+          Type: Api
+          Properties:
+            Path: /users/me/urls
+            Method: GET
+
+  # ============================================================================
+  # SERVICE 2: ANALYTICS SERVICE
+  # ============================================================================
+
+  # Analytics Dead Letter Queue (quarantines poison messages after 3 attempts)
+  AnalyticsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-analytics-dlq"
+
+  # Analytics Ingestion Queue
+  AnalyticsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-analytics-queue"
+      VisibilityTimeout: 30
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt AnalyticsDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  # SQS Policy: Allows SNS Topic to publish messages into AnalyticsQueue
+  AnalyticsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref AnalyticsQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt AnalyticsQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref LitlyEventsTopic
+
+  # SNS Subscription: Filters ONLY URL_CLICKED events into AnalyticsQueue
+  AnalyticsQueueSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref LitlyEventsTopic
+      Protocol: sqs
+      Endpoint: !GetAtt AnalyticsQueue.Arn
+      FilterPolicy:
+        eventType:
+          - URL_CLICKED
+
+  # Compute: SQS Batch Worker (Updates atomic counters in UrlsTable)
+  ClickConsumerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: services/analytics-service/
+      Handler: src/handlers/click-consumer.handler
+      Description: Consumes URL_CLICKED batches from SQS and updates atomic click counters
+      Environment:
+        Variables:
+          URLS_TABLE: !Ref UrlsTable
+      Policies:
+        # Least-privilege IAM: ONLY dynamodb:UpdateItem
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UrlsTable.Arn
+      Events:
+        ClickQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt AnalyticsQueue.Arn
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 5
+
+  # Compute: GET /urls/{shortCode}/analytics
+  GetAnalyticsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: services/analytics-service/
+      Handler: src/handlers/get-analytics.handler
+      Description: Returns aggregated click metrics and device/country breakdowns
+      Environment:
+        Variables:
+          URLS_TABLE: !Ref UrlsTable
+      Policies:
+        # Least-privilege IAM: ONLY dynamodb:GetItem
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UrlsTable.Arn
+      Events:
+        GetAnalyticsApi:
+          Type: Api
+          Properties:
+            Path: /urls/{shortCode}/analytics
+            Method: GET
+
+  # Persistence: Urls Table
+  UrlsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${AWS::StackName}-urls"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: shortCode
+          AttributeType: S
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: shortCode
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: UserUrlsIndex
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes:
+              - longUrl
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # ============================================================================
+  # SERVICE 3: USER & IDENTITY SERVICE
+  # ============================================================================
+
+  # AWS Cognito User Pool for Enterprise Identity & Authentication
+  LitlyUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-user-pool"
+      AutoVerifiedAttributes:
+        - email
+      UsernameAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          RequireUppercase: true
+
+  # AWS Cognito App Client for API consumers
+  LitlyUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "${AWS::StackName}-web-client"
+      UserPoolId: !Ref LitlyUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_SRP_AUTH
+
+  # Compute: POST /users/sync (Profile sync & USER_REGISTERED event)
+  SyncUserFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: services/user-service/
+      Handler: src/handlers/sync-user.handler
+      Description: Synchronizes user profile and emits USER_REGISTERED event to SNS
+      Environment:
+        Variables:
+          URLS_TABLE: !Ref UrlsTable
+          EVENT_TOPIC_ARN: !Ref LitlyEventsTopic
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt UrlsTable.Arn
+            - Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref LitlyEventsTopic
+      Events:
+        SyncUserApi:
+          Type: Api
+          Properties:
+            Path: /users/sync
+            Method: POST
+
+  # Compute: GET /users/me (Retrieve authenticated user profile)
+  GetProfileFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: services/user-service/
+      Handler: src/handlers/get-profile.handler
+      Description: Retrieves profile and tier limits for authenticated user
+      Environment:
+        Variables:
+          URLS_TABLE: !Ref UrlsTable
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UrlsTable.Arn
+      Events:
+        GetProfileApi:
+          Type: Api
+          Properties:
+            Path: /users/me
+            Method: GET
+
+  # Compute: PATCH /users/me (Update user preferences)
+  UpdateProfileFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: services/user-service/
+      Handler: src/handlers/update-profile.handler
+      Description: Updates preferences and settings for authenticated user
+      Environment:
+        Variables:
+          URLS_TABLE: !Ref UrlsTable
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UrlsTable.Arn
+      Events:
+        UpdateProfileApi:
+          Type: Api
+          Properties:
+            Path: /users/me
+            Method: PATCH
+
+  # ============================================================================
+  # SERVICE 4: NOTIFICATION SERVICE
+  # ============================================================================
+
+  # Notification Dead Letter Queue (quarantines failed notifications after 3 attempts)
+  NotificationDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-notification-dlq"
+      MessageRetentionPeriod: 1209600 # 14 days
+
+  # Notification Ingestion Queue
+  NotificationQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-notification-queue"
+      VisibilityTimeout: 30
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt NotificationDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  # SQS Policy: Allows SNS Topic to publish messages into NotificationQueue
+  NotificationQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref NotificationQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt NotificationQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref LitlyEventsTopic
+
+  # SNS Subscription: Filters USER_REGISTERED, URL_CREATED, URL_DELETED events
+  NotificationQueueSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref LitlyEventsTopic
+      Protocol: sqs
+      Endpoint: !GetAtt NotificationQueue.Arn
+      FilterPolicy:
+        eventType:
+          - USER_REGISTERED
+          - URL_CREATED
+          - URL_DELETED
+
+  # Compute: SQS Batch Worker (Idempotent Notification Dispatcher)
+  NotificationConsumerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: services/notification-service/
+      Handler: src/handlers/notification-consumer.handler
+      Description: Consumes notification events from SQS with DynamoDB idempotency checks
+      Environment:
+        Variables:
+          URLS_TABLE: !Ref UrlsTable
+      Policies:
+        # Least-privilege IAM: ONLY dynamodb:PutItem on UrlsTable for idempotency markers
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt UrlsTable.Arn
+      Events:
+        NotificationQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt NotificationQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  # ============================================================================
+  # OBSERVABILITY & OPERATIONAL ALARMS
+  # ============================================================================
+
+  # Alarm: Dead-letter queue captures failed click analytics messages
+  AnalyticsDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: "Triggers when poison pill messages enter Analytics DLQ"
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt AnalyticsDeadLetterQueue.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # Alarm: Dead-letter queue captures failed customer notifications
+  NotificationDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: "Triggers when failed notification emails or alerts enter DLQ"
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt NotificationDeadLetterQueue.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  ApiEndpoint:
+    Description: Base API Gateway URL for deployment stage
+    Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/Prod/"
+  UrlsTableName:
+    Description: DynamoDB Table Name
+    Value: !Ref UrlsTable
+  EventsTopicArn:
+    Description: Central SNS Events Topic ARN
+    Value: !Ref LitlyEventsTopic
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref LitlyUserPool
+  UserPoolClientId:
+    Description: Cognito App Client ID
+    Value: !Ref LitlyUserPoolClient
+  NotificationQueueUrl:
+    Description: SQS Notification Queue URL
+    Value: !Ref NotificationQueue
+  NotificationQueueArn:
+    Description: SQS Notification Queue ARN
+    Value: !GetAtt NotificationQueue.Arn

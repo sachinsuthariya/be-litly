@@ -1,0 +1,11 @@
+{
+  "requestContext": {
+    "authorizer": {
+      "claims": {
+        "sub": "user-456",
+        "email": "alice@example.com"
+      }
+    }
+  }
+}
+

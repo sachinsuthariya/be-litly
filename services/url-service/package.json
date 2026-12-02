@@ -1,0 +1,41 @@
+{
+  "name": "@litly/url-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {},
+  "devDependencies": {
+    "@aws-sdk/client-dynamodb": "^3.398.0",
+    "@aws-sdk/client-sns": "^3.398.0",
+    "@aws-sdk/lib-dynamodb": "^3.398.0",
+    "aws-sdk-client-mock": "^2.0.0",
+    "jest": "^29.2.1"
+  },
+  "scripts": {
+    "test": "node --experimental-vm-modules ../../node_modules/jest/bin/jest.js",
+    "test:coverage": "node --experimental-vm-modules ../../node_modules/jest/bin/jest.js --coverage",
+    "test:watch": "node --experimental-vm-modules ../../node_modules/jest/bin/jest.js --watch",
+    "start:local": "cd ../.. && npm run start:local",
+    "invoke:create": "cd ../.. && npm run invoke:create-url",
+    "invoke:get": "cd ../.. && npm run invoke:get-url",
+    "invoke:list": "cd ../.. && npm run invoke:list-urls",
+    "invoke:list-user": "cd ../.. && npm run invoke:list-user-urls",
+    "invoke:delete": "cd ../.. && npm run invoke:delete-url",
+    "dev:sync": "cd ../.. && npm run dev:sync",
+    "deploy:dev": "cd ../.. && npm run deploy:dev",
+    "deploy:stage": "cd ../.. && npm run deploy:stage",
+    "deploy:prod": "cd ../.. && npm run deploy:prod"
+  },
+  "jest": {
+    "testMatch": [
+      "**/tests/**/*.test.mjs"
+    ],
+    "modulePathIgnorePatterns": [
+      "<rootDir>/.aws-sam"
+    ],
+    "moduleFileExtensions": [
+      "mjs",
+      "js"
+    ]
+  }
+}

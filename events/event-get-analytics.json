@@ -1,0 +1,8 @@
+{
+  "httpMethod": "GET",
+  "path": "/urls/abc123/analytics",
+  "pathParameters": {
+    "shortCode": "abc123"
+  }
+}
+
